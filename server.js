@@ -47,14 +47,17 @@ const TRIAL_ACCENTS = ['#2563eb', '#7c3aed', '#059669', '#d97706', '#dc2626', '#
 function freshState() {
   return {
     app: 'school-magazine-collage',
+    epoch: crypto.randomUUID(), // 每次清空/载入示例都换新：旧画面对同号新试贴一律失效
     cols: COLS,
     rows: ROWS,
     authors: AUTHORS,
     palette: PALETTE,
     trialAccents: TRIAL_ACCENTS,
     withdrawn: [],          // 已撤稿的署名 id（永久生效，可恢复）
+    authorVer: {},          // 每个署名的“撤稿/恢复版本号”，恢复后也会 +1
     withdrawals: [],        // {authorId, name, by, at}
     cells: Array.from({ length: COLS * ROWS }, () => []), // 每格笔迹叠栈
+    cellVer: new Array(COLS * ROWS).fill(0), // 每格内容版本号，任何落格/转贴都 +1
     rects: [],              // 原画矩形操作记录
     patches: [],            // 框选片段（快照）
     trials: [],             // 试贴（待贴 / 已确认 / 已取消）
@@ -95,7 +98,14 @@ function visibleAt(x, y) {
 }
 
 function pushEntry(x, y, entry) {
-  state.cells[cellIndex(x, y)].push(entry);
+  const idx = cellIndex(x, y);
+  state.cells[idx].push(entry);
+  state.cellVer[idx] += 1; // 任何落格（原画/转贴）都推进该格版本
+}
+
+/** 署名撤稿或恢复都推进其版本号，使“撤稿→恢复”这种回到原样的变化也能被发现。 */
+function bumpAuthorVer(authorId) {
+  state.authorVer[authorId] = (state.authorVer[authorId] || 0) + 1;
 }
 
 function sameCell(a, b) {
@@ -151,16 +161,129 @@ function trialDiff(t) {
   return { patchChanges, targetChanges, conflicts: patchChanges.length + targetChanges.length > 0 };
 }
 
+/* --------------------- “点击时看到的画面”比对 --------------------- */
+
+/** 只接受形状合法的画面指纹，防止伪造数据影响比对。 */
+function sanitizeView(v) {
+  if (!v || typeof v !== 'object') return null;
+  if (typeof v.epoch !== 'string' || !Number.isInteger(v.x) || !Number.isInteger(v.y)) return null;
+  if (!v.patch || typeof v.patch !== 'object' || !v.targets || typeof v.targets !== 'object') return null;
+  if (!v.cellV || typeof v.cellV !== 'object' || !v.authorV || typeof v.authorV !== 'object') return null;
+  const cellOk = (c) => c === null || (c && typeof c.a === 'string' && validateColor(c.c));
+  const verOk = (n) => Number.isInteger(n) && n >= 0;
+  for (const [key, c] of Object.entries(v.patch)) {
+    if (!/^\d+,\d+$/.test(key) || !cellOk(c)) return null;
+  }
+  for (const [key, c] of Object.entries(v.targets)) {
+    if (!/^\d+,\d+$/.test(key) || !cellOk(c)) return null;
+  }
+  for (const [key, n] of Object.entries(v.cellV)) {
+    if (!/^\d+,\d+$/.test(key) || !verOk(n)) return null;
+  }
+  for (const [aid, n] of Object.entries(v.authorV)) {
+    if (typeof aid !== 'string' || !verOk(n)) return null;
+  }
+  return {
+    epoch: v.epoch, x: v.x, y: v.y,
+    patch: v.patch, targets: v.targets, cellV: v.cellV, authorV: v.authorV,
+  };
+}
+
+/**
+ * 比对“点击确认时看到的画面”与服务端当前画面：
+ *  moved        —— 试贴被移了位；
+ *  patchDrift   —— 贴片可见图案变了（撤稿变透明 / 恢复重现 / 颜色署名换了），
+ *                  含“撤稿→恢复”这种内容回到原样、但署名版本已推进的情况；
+ *  targetDrift  —— 要盖住的底格换了颜色或署名（按格版本与当前可见内容双重判断）。
+ * 贴片透明洞与贴片框外的格子不在指纹内，那里的改动（含版本推进）不会拦截。
+ */
+function viewDrift(t, view) {
+  const p = findPatch(t.patchId);
+  const moved = t.x !== view.x || t.y !== view.y;
+  const patchDrift = [];
+  const targetDrift = [];
+  if (!p) return { moved, patchDrift, targetDrift, conflicts: true };
+
+  const keys = new Set([...Object.keys(view.patch), ...Object.keys(p.cells)]);
+  for (const key of keys) {
+    const [lx, ly] = key.split(',').map(Number);
+    const snapshotCell = p.cells[key] ?? null;
+    const aid = snapshotCell ? snapshotCell.a : (view.patch[key] || {}).a;
+    const afterCell = snapshotCell && !state.withdrawn.includes(snapshotCell.a)
+      ? { a: snapshotCell.a, c: snapshotCell.c }
+      : null;
+    const beforeCell = view.patch[key] ?? null;
+    const authorChanged = (state.authorVer[aid] || 0) !== (view.authorV[aid] ?? 0);
+    if (authorChanged || !sameCell(beforeCell, afterCell)) {
+      const tx = t.x + lx;
+      const ty = t.y + ly;
+      let reason = 'patch-changed';
+      if (beforeCell && !afterCell) reason = 'withdrawn';
+      else if (!beforeCell && afterCell) reason = 'restored';
+      else if (authorChanged) reason = 'restored'; // 撤稿后又恢复：内容相同但画面曾变化
+      patchDrift.push({
+        key, lx, ly, x: tx, y: ty,
+        a: aid,
+        name: authorName(aid),
+        c: (afterCell || beforeCell).c,
+        from: beforeCell ? { a: beforeCell.a, name: authorName(beforeCell.a), c: beforeCell.c } : null,
+        to: afterCell ? { a: afterCell.a, name: authorName(afterCell.a), c: afterCell.c } : null,
+        reason,
+      });
+    }
+
+    // 底格比对用点击画面里的位置；格版本推进或当前可见内容不同都算变化
+    const tvx = view.x + lx;
+    const tvy = view.y + ly;
+    const baseCell = view.targets[key] ?? null;
+    const curCell = visibleAt(tvx, tvy);
+    const cellChanged = (state.cellVer[cellIndex(tvx, tvy)] || 0) !== (view.cellV[key] ?? 0);
+    if (cellChanged || !sameCell(baseCell, curCell)) {
+      targetDrift.push({
+        key, lx, ly, x: tvx, y: tvy,
+        from: baseCell ? { a: baseCell.a, name: authorName(baseCell.a), c: baseCell.c } : null,
+        to: curCell ? { a: curCell.a, name: authorName(curCell.a), c: curCell.c } : null,
+        reason: 'target-changed',
+      });
+    }
+  }
+  const conflicts = moved || patchDrift.length > 0 || targetDrift.length > 0;
+  return { moved, patchDrift, targetDrift, conflicts };
+}
+
+/** 合并两组变化明细（同 key 同 reason 去重）。 */
+function mergeChanges(a, b) {
+  const seen = new Set();
+  const out = [];
+  for (const ch of [...a, ...b]) {
+    const tag = `${ch.key}|${ch.reason}`;
+    if (!seen.has(tag)) { seen.add(tag); out.push(ch); }
+  }
+  return out;
+}
+
 /** 对外序列化：附带每个试贴的实时差异与序号颜色。 */
 function serialize() {
   const trials = state.trials.map((t) => {
     const d = trialDiff(t);
+    let patchChanges = d.patchChanges;
+    let targetChanges = d.targetChanges;
+    let moved = false;
+    if (t.awaiting && t.awaitingView) {
+      // 等待重新确认期间，差异始终相对“上次点击时看到的画面”标出（含移位/恢复）
+      const vd = viewDrift(t, t.awaitingView);
+      moved = vd.moved;
+      patchChanges = mergeChanges(vd.patchDrift, d.patchChanges);
+      targetChanges = mergeChanges(vd.targetDrift, d.targetChanges);
+    }
+    const { awaitingView, ...rest } = t;
     return {
-      ...t,
+      ...rest,
       accent: TRIAL_ACCENTS[(t.num - 1) % TRIAL_ACCENTS.length],
-      conflicts: d.conflicts,
-      patchChanges: d.patchChanges,
-      targetChanges: d.targetChanges,
+      moved,
+      conflicts: patchChanges.length + targetChanges.length > 0 || moved,
+      patchChanges,
+      targetChanges,
     };
   });
   const pastes = state.pastes.map((p) => ({ ...p, num: p.num }));
@@ -179,13 +302,13 @@ function handleOp(op) {
   switch (op.type) {
     case 'reset': {
       state = freshState();
-      addLog('画布已清空，重新开始合画', by, 'reset');
+      addLog('画布已清空，重新开始合画（旧画面的确认全部失效）', by, 'reset');
       return { ok: true, reset: true };
     }
 
     case 'seed': {
       seedDemo(by);
-      return { ok: true, seeded: true };
+      return { ok: true, seeded: true, epoch: state.epoch };
     }
 
     case 'rect': {
@@ -278,6 +401,8 @@ function handleOp(op) {
         baseline,
         status: 'active',   // active | confirmed | cancelled
         awaiting: false,    // 确认时发现变化后，整片等待重新确认
+        awaitingView: null, // 上次点击确认时的画面指纹（标出差异的基准）
+        epoch: state.epoch, // 所属画布纪元：清空/重载后旧确认对同号新试贴无效
         by, at: Date.now(),
         confirmedAt: null, pasteId: null,
       };
@@ -298,6 +423,7 @@ function handleOp(op) {
       }
       t.x = x; t.y = y;
       t.awaiting = false; // 重新摆放即重新建立比对基线
+      t.awaitingView = null;
       t.baseline = {};
       for (const key of Object.keys(p.cells)) {
         const [lx, ly] = key.split(',').map(Number);
@@ -311,26 +437,53 @@ function handleOp(op) {
     case 'confirm-trial': {
       const t = findTrial(op.id);
       if (!t) return { ok: false, status: 404, error: '试贴不存在' };
-      if (t.status !== 'active') return { ok: false, status: 409, error: '该试贴已经处理过' };
+      if (t.status !== 'active') return { ok: false, status: 409, error: '该试贴已经处理过，同一张试贴只贴一次' };
       const p = findPatch(t.patchId);
       if (!p) return { ok: false, status: 404, error: '框选片段已丢失' };
-      const d = trialDiff(t);
 
-      // 第一次确认且发现变化：标出变化，整片等待重新确认，暂不粘贴。
-      if (!op.reconfirm && d.conflicts) {
+      const view = sanitizeView(op.view);
+      // 重新载入示例/清空画布后，旧画面对同号的新试贴一律无效
+      if (view && view.epoch !== t.epoch) {
+        return { ok: false, status: 409, error: '这是重新载入前的旧确认，请按当前画面重新确认' };
+      }
+
+      const d = trialDiff(t);
+      let vd = null;
+      if (view) vd = viewDrift(t, view);
+
+      // 拦截规则：
+      //  · 带点击画面（正常前端流程）——每次确认都只以“点击时看到的画面”为准：
+      //    试贴移位 / 贴片可见图案变化（撤稿变透明、恢复重现等）/ 底格换颜色或署名
+      //    → 整片不贴，标出差异等编辑重新确认。贴片透明洞与框外内容的变化不在
+      //    指纹内，照常粘贴。首次确认原有的变化提示与拦截由同一套差异明细给出。
+      //  · 无点击画面的旧客户端/脚本——沿用旧语义：首次按放置基线拦截，显式重新确认放行。
+      const firstConfirm = !t.awaiting;
+      const blockedByView = vd ? vd.conflicts : false;
+      const blockedByBaseline = !vd && firstConfirm && !op.reconfirm && d.conflicts;
+
+      if (blockedByView || blockedByBaseline) {
         t.awaiting = true;
+        // 每次点击都以该次看到的画面为准：保存最近一次点击的画面，
+        // 纸上标记/卡片明细始终相对它标出（直到移位、成功粘贴或取消）。
+        if (view) t.awaitingView = view;
+        const patchChanges = vd ? mergeChanges(vd.patchDrift, d.patchChanges) : d.patchChanges;
+        const targetChanges = vd ? mergeChanges(vd.targetDrift, d.targetChanges) : d.targetChanges;
+        const moved = vd ? vd.moved : false;
         const parts = [];
-        if (d.patchChanges.length) parts.push(`贴片有 ${d.patchChanges.length} 格因撤稿变透明`);
-        if (d.targetChanges.length) parts.push(`目标区有 ${d.targetChanges.length} 格换了颜色或署名`);
-        addLog(`${by} 确认试贴 #${t.num} 时发现变化（${parts.join('；')}），已标出，整片等待重新确认`, by, 'conflict');
+        if (moved) parts.push('试贴已经移了位');
+        if (patchChanges.length) parts.push(`贴片有 ${patchChanges.length} 格可见图案变了（撤稿变透明/恢复重现）`);
+        if (targetChanges.length) parts.push(`目标区有 ${targetChanges.length} 格换了颜色或署名`);
+        const detail = parts.length ? parts.join('；') : '点击确认后画面已被他人改动';
+        addLog(`${by} 确认试贴 #${t.num} 时发现变化（${detail}），已标出，整片等待重新确认`, by, 'conflict');
         return {
-          ok: true, applied: false, awaiting: true,
-          conflicts: { patchChanges: d.patchChanges, targetChanges: d.targetChanges },
+          ok: true, applied: false, awaiting: true, moved,
+          conflicts: { patchChanges, targetChanges, moved },
           trial: serialize().trials.find((tt) => tt.id === t.id),
         };
       }
 
-      // 重新确认（或本就无变化）：按当前有效贴片整片粘贴。
+      // 当前画面与点击时一致（或本就无变化）：按当前有效贴片整片粘贴。
+      const wasAwaiting = t.awaiting;
       state.seq.paste += 1;
       const pasteId = `ps${state.seq.paste}`;
       const appliedCells = [];
@@ -352,10 +505,11 @@ function handleOp(op) {
       state.pastes.push(paste);
       t.status = 'confirmed';
       t.awaiting = false;
+      t.awaitingView = null;
       t.confirmedAt = Date.now();
       t.pasteId = pasteId;
       addLog(
-        `${by} ${op.reconfirm ? '重新确认并' : ''}粘贴了试贴 #${t.num} → 转贴 #${paste.num}，落格 ${appliedCells.length} 个${skipped ? `，撤稿透明跳过 ${skipped} 格` : ''}`,
+        `${by} ${op.reconfirm || wasAwaiting ? '重新确认并' : ''}粘贴了试贴 #${t.num} → 转贴 #${paste.num}，落格 ${appliedCells.length} 个${skipped ? `，撤稿透明跳过 ${skipped} 格` : ''}`,
         by, 'paste',
       );
       return { ok: true, applied: true, pasteId, paste: { ...paste, num: paste.num } };
@@ -367,6 +521,7 @@ function handleOp(op) {
       if (t.status === 'active') {
         t.status = 'cancelled';
         t.awaiting = false;
+        t.awaitingView = null;
         addLog(`${by} 取消了试贴 #${t.num}`, by, 'cancel');
       }
       return { ok: true };
@@ -378,6 +533,7 @@ function handleOp(op) {
       if (!state.withdrawn.includes(author.id)) {
         state.withdrawn.push(author.id);
         state.withdrawals.push({ authorId: author.id, name: author.name, by, at: Date.now() });
+        bumpAuthorVer(author.id);
         addLog(`按署名撤稿「${author.name}」：原画、历次转贴与待贴图案中该生笔迹全部变透明（含被遮住部分），各露出底画`, by, 'withdraw');
       }
       return { ok: true, withdrawn: [...state.withdrawn] };
@@ -386,7 +542,9 @@ function handleOp(op) {
     case 'restore': {
       const author = authorById(op.authorId);
       if (!author) return { ok: false, status: 400, error: '署名不存在' };
+      const wasWithdrawn = state.withdrawn.includes(author.id);
       state.withdrawn = state.withdrawn.filter((id) => id !== author.id);
+      if (wasWithdrawn) bumpAuthorVer(author.id);
       addLog(`恢复了署名「${author.name}」的笔迹显示`, by, 'restore');
       return { ok: true, withdrawn: [...state.withdrawn] };
     }

@@ -30,6 +30,7 @@ let resetArmed = false;
 let resetTimer = null;
 let drag = null;              // 当前指针手势
 let localDrag = null;        // 拖动试贴时的本地原点覆盖 {id,x,y}
+let inflightConfirm = new Set(); // 同一张试贴同时只允许一个确认请求（只贴一次）
 let es = null;
 let editorName = localStorage.getItem('collage.editorName') || `编辑${Math.floor(1000 + Math.random() * 9000)}`;
 
@@ -47,6 +48,15 @@ async function fetchState() {
   return data.state;
 }
 
+/* 只接受更新的画布：迟到的回复（更旧的 rev 或已被清空/重载的纪元）不能抹掉刚贴的图案。 */
+function applyState(next) {
+  if (!next) return false;
+  if (S && next.epoch === S.epoch && Number(next.rev) <= Number(S.rev)) return false;
+  S = next;
+  renderAll();
+  return true;
+}
+
 async function sendOp(op) {
   const r = await fetch('/api/op', {
     method: 'POST',
@@ -55,9 +65,9 @@ async function sendOp(op) {
   });
   const data = await r.json().catch(() => ({}));
   if (!r.ok || data.ok === false) {
-    throw new Error(data.error || `操作失败（${r.status}）`);
+    throw Object.assign(new Error(data.error || `操作失败（${r.status}）`), { status: r.status });
   }
-  if (data.state) { S = data.state; renderAll(); }
+  if (data.state) applyState(data.state);
   return data;
 }
 
@@ -70,9 +80,11 @@ function connectSSE() {
   es.onmessage = (e) => {
     let msg;
     try { msg = JSON.parse(e.data); } catch { return; }
-    if (msg.type === 'hello' || msg.type === 'state') {
-      S = msg.state;
+    if (msg.type === 'hello') {
+      S = msg.state;   // （重）连后的完整同步，直接采用
       renderAll();
+    } else if (msg.type === 'state') {
+      applyState(msg.state); // 乱序/迟到的广播按 rev 与纪元丢弃
     } else if (msg.type === 'presence') {
       renderPresence(msg.presence);
     }
@@ -236,10 +248,17 @@ function renderOverlay() {
     }
 
     for (const ch of t.patchChanges || []) {
-      marks.push(
-        `<div class="mark-patch" style="left:${ch.x * CELL}px;top:${ch.y * CELL}px"
-           title="贴片变化：${esc(ch.name)} 的该格已按署名撤稿，此处变透明（原颜色 ${esc(ch.c)}）">✕</div>`,
-      );
+      if (ch.reason === 'restored') {
+        marks.push(
+          `<div class="mark-patch restored" style="left:${ch.x * CELL}px;top:${ch.y * CELL}px"
+             title="贴片变化：${esc(ch.name)} 的撤稿已恢复，该格笔迹重新出现（颜色 ${esc(ch.c)}），与点击确认时看到的画面不同">↺</div>`,
+        );
+      } else {
+        marks.push(
+          `<div class="mark-patch" style="left:${ch.x * CELL}px;top:${ch.y * CELL}px"
+             title="贴片变化：${esc(ch.name)} 的该格已按署名撤稿，此处变透明（原颜色 ${esc(ch.c)}）">✕</div>`,
+        );
+      }
     }
     if (!dragHere) {
       for (const ch of t.targetChanges || []) {
@@ -250,11 +269,18 @@ function renderOverlay() {
       }
     }
 
+    const movedHere = !dragHere && t.awaiting && t.moved;
     badges.push(
       `<div class="trial-badge ${t.awaiting ? 'needs' : ''}"
          style="left:${ox * CELL + 2}px;top:${oy * CELL + 2}px;background:${t.awaiting ? '#dc2626' : t.accent}">
-         试贴#${t.num}${t.awaiting ? ' · 待重新确认' : ''}</div>`,
+         试贴#${t.num}${movedHere ? ' · 已移位' : t.awaiting ? ' · 待重新确认' : ''}</div>`,
     );
+    if (movedHere) {
+      marks.push(
+        `<div class="mark-moved" style="left:${ox * CELL}px;top:${oy * CELL}px;width:${p.w * CELL}px;height:${p.h * CELL}px"
+           title="试贴 #${t.num} 在确认后被移到了新位置，点击时看到的画面已失效，整片不贴，等重新确认"></div>`,
+      );
+    }
   }
   overlay.innerHTML = ghosts.join('') + marks.join('') + badges.join('');
 }
@@ -290,6 +316,9 @@ function diffDetails(changes, kind) {
   if (!changes || !changes.length) return '';
   const rows = changes.slice(0, 40).map((ch) => {
     if (kind === 'patch') {
+      if (ch.reason === 'restored') {
+        return `<div class="dc">(#${ch.x},${ch.y})</div><div>${esc(ch.name)} 的撤稿已恢复，贴片此格笔迹重现（<span class="mini-swatch" style="background:${esc(ch.c)}"></span>${esc(ch.c)}），点击确认时它还是透明的</div>`;
+      }
       return `<div class="dc">(#${ch.x},${ch.y})</div><div>${esc(ch.name)} 的笔迹已撤稿，贴片此格透明（原色 <span class="mini-swatch" style="background:${esc(ch.c)}"></span>${esc(ch.c)}）</div>`;
     }
     return `<div class="dc">(${ch.x},${ch.y})</div><div>${esc(fmtCell(ch.from))} → <b>${esc(fmtCell(ch.to))}</b></div>`;
@@ -315,8 +344,16 @@ function renderTrialPanel() {
     const status = t.awaiting
       ? `<span class="trial-status st-await">变化待重新确认</span>`
       : `<span class="trial-status st-active">预览中 · 排队 #${t.num}</span>`;
+    const movedBox = t.awaiting && t.moved
+      ? `<div class="diff-box moved-diff"><b>试贴已移位</b>：确认之后这张试贴被拖到了别处，点击时看到的位置已失效，整片不贴，请按当前位置重新确认。</div>`
+      : '';
+    const restoredCount = (t.patchChanges || []).filter((c) => c.reason === 'restored').length;
+    const withdrawnCount = (t.patchChanges || []).length - restoredCount;
+    const patchText = restoredCount
+      ? `贴片可见图案变化 ${t.patchChanges.length} 格${withdrawnCount ? `（撤稿透明 ${withdrawnCount} 格、恢复重现 ${restoredCount} 格）` : '（撤稿恢复后笔迹重现）'}。`
+      : `撤稿使该生在片段中的笔迹变透明（${t.patchChanges.length} 格）。`;
     const patchDiff = t.patchChanges.length
-      ? `<div class="diff-box patch-diff"><b>贴片变化 ${t.patchChanges.length} 格</b>：撤稿使该生在片段中的笔迹变透明。${diffDetails(t.patchChanges, 'patch')}</div>`
+      ? `<div class="diff-box patch-diff"><b>贴片变化 ${t.patchChanges.length} 格</b>：${patchText}${diffDetails(t.patchChanges, 'patch')}</div>`
       : '';
     const targetDiff = t.targetChanges.length
       ? `<div class="diff-box target-diff"><b>目标变化 ${t.targetChanges.length} 格</b>：要盖住的格子换了颜色或署名。${diffDetails(t.targetChanges, 'target')}</div>`
@@ -332,6 +369,7 @@ function renderTrialPanel() {
           片段 #${p ? p.num : '?'}：框选 (${p ? p.x0 : '?'},${p ? p.y0 : '?'})–(${p ? p.x1 : '?'},${p ? p.y1 : '?'})，保留 ${p ? p.count : 0} 个有色格<br/>
           目标左上角 <code>(${t.x},${t.y})</code> · ${t.by ? `放置人：${esc(t.by)}` : ''}
         </div>
+        ${movedBox}
         ${patchDiff}
         ${targetDiff}
         <div class="trial-actions">
@@ -482,7 +520,11 @@ function renderConflictBanner() {
   if (!awaiting.length) { banner.hidden = true; return; }
   const t = awaiting[0];
   const parts = [];
-  if (t.patchChanges.length) parts.push(`贴片内 ${t.patchChanges.length} 格因撤稿变透明`);
+  if (t.moved) parts.push('试贴已移了位');
+  if (t.patchChanges.length) {
+    const restored = t.patchChanges.filter((c) => c.reason === 'restored').length;
+    parts.push(`贴片内 ${t.patchChanges.length} 格可见图案变了${restored ? `（含 ${restored} 格恢复重现）` : '（撤稿变透明）'}`);
+  }
   if (t.targetChanges.length) parts.push(`目标区 ${t.targetChanges.length} 格换了颜色或署名`);
   const more = awaiting.length > 1 ? `（另有 ${awaiting.length - 1} 个试贴待重新确认）` : '';
   $('#conflictBannerText').innerHTML =
@@ -703,15 +745,57 @@ function locateTrial(id) {
 }
 
 async function confirmTrial(id, reconfirm) {
-  const data = await sendOp({ type: 'confirm-trial', id, reconfirm: !!reconfirm });
+  if (inflightConfirm.has(id)) return; // 重复点击/双端同时点：同一张试贴只发一次
+  const t = trialById(id);
+  if (!t) return;
+  inflightConfirm.add(id);
+  let data;
+  try {
+    data = await sendOp({
+      type: 'confirm-trial',
+      id,
+      reconfirm: !!reconfirm,
+      view: buildTrialView(t), // 每次确认都以点击时看到的画面为准
+    });
+  } catch (err) {
+    // 409：旧纪元确认 / 试贴已被处理；服务端权威状态会经 SSE 刷新本页
+    toast(err.message, 'error');
+    inflightConfirm.delete(id);
+    return;
+  }
+  inflightConfirm.delete(id);
   if (data?.applied) {
     focusTrial = null;
-    toast(`试贴 #${trialById(id)?.num || ''} 已确认粘贴到方格纸`, 'success');
+    const num = trialById(id)?.num || t.num;
+    toast(`试贴 #${num} 已确认粘贴到方格纸`, 'success');
   } else if (data?.awaiting) {
     toast('检测到变化，已在纸上标出；整片需重新确认', 'error');
     const card = $(`#trial-card-${id}`);
     card?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }
+}
+
+/* 构造点击瞬间的画面指纹：试贴位置、贴片各格可见图案、要盖住的底格现状，
+   以及对应的格版本/署名版本（服务端权威，原样回传）。
+   贴片透明洞与框外格子不进指纹——那里的变化不拦截。 */
+function buildTrialView(t) {
+  const p = patchById(t.patchId);
+  const patch = {};
+  const targets = {};
+  const cellV = {};
+  const authorV = {};
+  if (p) {
+    for (const [key, cell] of Object.entries(p.cells)) {
+      const [lx, ly] = key.split(',').map(Number);
+      const tx = t.x + lx;
+      const ty = t.y + ly;
+      patch[key] = S.withdrawn.includes(cell.a) ? null : { a: cell.a, c: cell.c };
+      targets[key] = visibleAtClient(tx, ty);
+      cellV[key] = S.cellVer[ty * S.cols + tx] || 0;
+      authorV[cell.a] = S.authorVer?.[cell.a] || 0;
+    }
+  }
+  return { epoch: S.epoch, x: t.x, y: t.y, patch, targets, cellV, authorV };
 }
 
 /* ---------------- 事件委托 ---------------- */
