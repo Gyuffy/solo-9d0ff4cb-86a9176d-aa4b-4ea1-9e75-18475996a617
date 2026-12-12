@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>校刊花边 · 双人方格拼贴协作页</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23fdf6e9'/%3E%3Crect x='5' y='7' width='9' height='5' fill='%23e85d75'/%3E%3Crect x='16' y='7' width='11' height='5' fill='%232f6fed'/%3E%3Crect x='5' y='16' width='16' height='5' fill='%232fa866'/%3E%3Crect x='23' y='16' width='4' height='9' fill='%23f0a020'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 32 32" width="28" height="28">
+          <rect width="32" height="32" rx="7" fill="#fdf6e9" stroke="#e3d5b8"/>
+          <rect x="5" y="7" width="9" height="5" rx="1" fill="#e85d75"/>
+          <rect x="16" y="7" width="11" height="5" rx="1" fill="#2f6fed"/>
+          <rect x="5" y="16" width="16" height="5" rx="1" fill="#2fa866"/>
+          <rect x="23" y="16" width="4" height="9" rx="1" fill="#f0a020"/>
+        </svg>
+      </span>
+      <div class="brand-text">
+        <h1>校刊花边 · 方格拼贴协作页</h1>
+        <p>两位编辑共用一张网页方格纸 · 框选试贴 · 按署名撤稿</p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <div class="presence" id="presence" title="当前在线的编辑"></div>
+      <label class="editor-name">
+        <span>编辑署名</span>
+        <input id="editorName" type="text" maxlength="24" value="" aria-label="当前编辑的名字" />
+      </label>
+      <span class="conn" id="connStatus" title="与协作服务器的连接状态"><i class="dot"></i><b>已连接</b></span>
+      <button class="btn btn-ghost" id="seedBtn" type="button">载入示例花边</button>
+      <button class="btn btn-ghost danger-ghost" id="resetBtn" type="button">清空画布</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- 左侧：工具 / 署名 / 颜色 -->
+    <aside class="panel panel-left" aria-label="绘制工具">
+      <section class="card">
+        <h2 class="card-title">① 选择工具</h2>
+        <div class="tool-group" role="tablist" aria-label="方格工具">
+          <button class="tool-btn active" id="toolRect" data-tool="rect" type="button" role="tab" aria-selected="true">
+            <span class="tool-ico">▭</span>画实心矩形
+          </button>
+          <button class="tool-btn" id="toolSelect" data-tool="select" type="button" role="tab" aria-selected="false">
+            <span class="tool-ico">▚</span>框选试贴
+          </button>
+          <button class="tool-btn" id="toolInspect" data-tool="inspect" type="button" role="tab" aria-selected="false">
+            <span class="tool-ico">⌖</span>点格查署名
+          </button>
+        </div>
+        <p class="tool-hint" id="toolHint"></p>
+      </section>
+
+      <section class="card">
+        <h2 class="card-title">② 选择署名</h2>
+        <div class="author-picker" id="authorPicker" role="radiogroup" aria-label="学生署名"></div>
+      </section>
+
+      <section class="card">
+        <h2 class="card-title">③ 选择颜色</h2>
+        <div class="color-picker" id="colorPicker" aria-label="矩形颜色"></div>
+        <div class="color-custom">
+          <label class="color-native" title="自定义颜色">
+            <input type="color" id="customColor" value="#e85d75" aria-label="自定义颜色" />
+            <span>自定义</span>
+          </label>
+          <code id="colorHex">#e85d75</code>
+        </div>
+      </section>
+
+      <section class="card flow-card">
+        <h2 class="card-title">操作流程</h2>
+        <ol class="flow-list">
+          <li>选署名与颜色，在方格纸上拖出<b>实心矩形</b>。</li>
+          <li>切到「框选试贴」，拖框一段花边，快照保留当时各格的颜色与署名，空格不遮底。</li>
+          <li>点击别处放置<b>试贴预览</b>；同位置可连续排队、同时预览，也可直接拖动预览移位。</li>
+          <li>在右侧「待贴队列」点<b>确认粘贴</b>；若撤稿或底格变化，会标出变化并整片等待重新确认。</li>
+          <li>任何时候都可在「署名撤稿」按署名撤回，无需等试贴结束。</li>
+        </ol>
+      </section>
+    </aside>
+
+    <!-- 中间：方格纸 -->
+    <section class="paper-column">
+      <div class="paper-toolbar">
+        <div class="paper-meta" id="paperMeta">方格纸 40 × 28</div>
+        <div class="coord-readout" id="coordReadout">—</div>
+        <div class="paper-legend">
+          <span><i class="lg lg-base"></i>原画/转贴</span>
+          <span><i class="lg lg-ghost"></i>试贴预览</span>
+          <span><i class="lg lg-change"></i>变化标记</span>
+        </div>
+      </div>
+
+      <div class="place-bar" id="placeBar" hidden>
+        <span class="place-bar-text">
+          <b>正在放置框选片段 <span id="placePatchId"></span></b>：点击方格设定试贴左上角（可连续放置多个）；也可在纸上拖出新区段重新框选。
+        </span>
+        <button class="btn btn-sm btn-ghost" id="cancelPlaceBtn" type="button">取消放置 (Esc)</button>
+      </div>
+
+      <div class="conflict-banner" id="conflictBanner" hidden>
+        <span class="cb-icon">⚠</span>
+        <div class="cb-text" id="conflictBannerText"></div>
+        <button class="btn btn-sm btn-warn" id="gotoReconfirmBtn" type="button">去重新确认</button>
+      </div>
+
+      <div class="paper-scroll" id="paperScroll">
+        <div class="paper" id="paper" aria-label="网页方格纸，可拖动绘制、框选和查看">
+          <div class="grid-cells" id="gridCells"></div>
+          <div class="overlay" id="overlay"></div>
+          <div class="hover-cell" id="hoverCell" hidden></div>
+          <div class="marquee" id="marquee" hidden></div>
+        </div>
+      </div>
+
+      <div class="paper-status" id="paperStatus">就绪：选择工具后在方格纸上操作。所有改动会实时同步给另一位编辑。</div>
+    </section>
+
+    <!-- 右侧：撤稿 / 队列 / 查格 / 动态 -->
+    <aside class="panel panel-right" aria-label="协作管理">
+      <section class="card">
+        <h2 class="card-title">署名撤稿 <span class="title-sub">按署名撤回全部笔迹</span></h2>
+        <p class="panel-note">撤稿立即生效，<b>不用等试贴结束</b>。原画、历次转贴、待贴图案中该生笔迹（含被遮住的部分）一律变透明，每处露出各自底画。</p>
+        <div class="withdraw-list" id="authorPanel"></div>
+      </section>
+
+      <section class="card">
+        <h2 class="card-title">待贴队列 · 试贴 <span class="title-sub" id="queueCount"></span></h2>
+        <div class="trial-list" id="trialPanel"></div>
+      </section>
+
+      <section class="card">
+        <h2 class="card-title">点格查署名</h2>
+        <div class="inspector" id="inspector">
+          <p class="muted">切到「点格查署名」后点击任意方格，可查看该格当前署名、颜色以及被覆盖的叠层。</p>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2 class="card-title">协作记录</h2>
+        <ul class="log-list" id="logPanel"></ul>
+      </section>
+    </aside>
+  </main>
+
+  <div class="toast-wrap" id="toastWrap" aria-live="polite"></div>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

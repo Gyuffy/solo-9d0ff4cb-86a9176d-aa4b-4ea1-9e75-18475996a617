@@ -1,0 +1,21 @@
+services:
+  collage:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: school-magazine-collage:latest
+    container_name: school-magazine-collage
+    restart: unless-stopped
+    # 主端口 8080；同时映射 3000 -> 容器 8080，兼容按 3000 探测的环境。
+    ports:
+      - "8080:8080"
+      - "3000:8080"
+    environment:
+      - HOST=0.0.0.0
+      - PORT=8080
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/api/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 2s

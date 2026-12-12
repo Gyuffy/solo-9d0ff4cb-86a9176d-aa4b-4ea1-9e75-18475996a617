@@ -1,0 +1,17 @@
+{
+  "name": "school-magazine-collage",
+  "version": "1.0.0",
+  "private": true,
+  "description": "校刊花边双人方格纸拼贴协作页：框选试贴、排队预览、按署名撤稿、变化重确认，Docker Compose 启动。",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "smoke": "node test/api-smoke.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT"
+}
